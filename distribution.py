@@ -16,6 +16,23 @@ META='meridian-release.json'; PAYLOAD='meridian-managed.zip'
 SCRIPT='kubejs/server_scripts/meridian_recipe_conflicts.js'
 OWN='meridian-1.0.0.jar'
 STATE='.meridian-updater/state.json'
+EXTRA='meridian-extra-mods.zip'
+# Exact author-published alternatives: matched SHA-512 to the current lock, not a version-name guess.
+ALTERNATIVES={
+    'framework-neoforge-1.21.1-0.13.11.jar':('bcc662c5588d0bd898f0878913b6d94d13e8fe7d58b54ae4fa15cf584a6ed5a4d202533f71f7ca40affcbd221da3d29d8b3af06329ae84faf75c68da99f27551','https://github.com/MrCrayfish/Framework/releases/download/v1.21.1-0.13.11/framework-neoforge-1.21.1-0.13.11-signed.jar'),
+    'goblintraders-neoforge-1.21.1-1.11.2.jar':('020a4c812b83edf4c5bbd6cf1dee61ada945792632571e5814ad31f254e4fe1bd7e20e64c195d2997949711888f18f7ae96f0375a1e19262ec0284015ac27d83','https://github.com/MrCrayfish/GoblinTraders/releases/download/v1.21.1-1.11.2/goblintraders-neoforge-1.21.1-1.11.2-signed.jar'),
+    'MoogsEndStructures-universal-1.21-2.2.1.jar':('a7c8f9ee1e9bd4abb6a3ac8e74b7b23b23a511b4df6e576d742ca3933f93e2ea1d802f1af71ee3a05cd4b9dbb33f54d8d7b07a005463aab0e7231643810b6ee5','https://modrinth.com/mod/r4PuRGfV/version/dhC9IOqq')
+}
+FTB_FILES={
+    'ftb-chunks-neoforge-2101.1.25.jar':(314906,10122163),
+    'ftb-library-neoforge-2101.1.41.jar':(404465,10116940),
+    'ftb-quests-neoforge-2101.1.42.jar':(289412,10412788),
+    'ftb-teams-neoforge-2101.1.12.jar':(404468,9434081)
+}
+def alternative(name,row):
+    item=ALTERNATIVES.get(name)
+    return item[1] if item and row.get('sha512')==item[0] and CURSE.fullmatch(row.get('source','')) else None
+
 
 def sha(path):
     with path.open('rb') as f:
@@ -116,7 +133,7 @@ class AssetRedirect(urllib.request.HTTPRedirectHandler):
 def public_asset(repo,asset,path,tag=None):
     """Unauthenticated HTTPS only. No GitHub API token, CLI, account, or rate-limited API call."""
     repository(repo)
-    if asset not in (META,PAYLOAD):raise ValueError('Unsupported public asset')
+    if asset not in (META,PAYLOAD,EXTRA):raise ValueError('Unsupported public asset')
     if tag is not None:
         if not TAG.fullmatch(tag):raise ValueError('Invalid release tag')
         stable_version(tag)
@@ -158,6 +175,22 @@ def validate(m):
         if len(safe_path(name).parts)!=1 or not name.endswith('.jar') or name.casefold() in seen or not isinstance(entry,dict) or not SHA.fullmatch(entry.get('sha512','')):raise ValueError('Invalid mod: '+name)
         seen.add(name.casefold());url=entry.get('source','')
         if not (MODRINTH.fullmatch(url) or CURSE.fullmatch(url) or name==OWN and url=='pack/Meridian.java'):raise ValueError('Invalid source')
+    extra=m.get('extra')
+    if extra is not None:
+        if not isinstance(extra,dict) or not SHA.fullmatch(extra.get('sha512','')) or not isinstance(extra.get('files'),dict):raise ValueError('Invalid extra pack')
+        entries=extra['files'];seen=set();jars=set();notices=set()
+        for name,h in entries.items():
+            path=safe_path(name)
+            if name.casefold() in seen or name in files or not SHA.fullmatch(h):raise ValueError('Invalid extra pack entry')
+            seen.add(name.casefold())
+            if len(path.parts)==2 and path.parts[0]=='mods':
+                n=path.parts[1]
+                if n==OWN or n not in mods or mods[n]['sha512']!=h:raise ValueError('Extra JAR is not pinned')
+                jars.add(n)
+            elif len(path.parts)>=4 and path.parts[:2]==('.meridian-updater','extra-licenses'):
+                notices.add(path.parts[2])
+            else:raise ValueError('Unapproved extra ZIP path')
+        if jars!=notices:raise ValueError('Extra mods need corresponding license notices')
     ss=m.get('server_mods')
     if ss is not None and (not isinstance(ss,list) or len(ss)!=len(set(ss)) or OWN not in ss or not set(ss)<=set(mods)):raise ValueError('Invalid dedicated server subset')
     if files.get('mods/'+OWN)!=mods.get(OWN,{}).get('sha512') or SCRIPT not in files:raise ValueError('Incomplete Meridian payload')
@@ -176,6 +209,36 @@ def include_guide_inventory(files,root):
     if any(not page.startswith('assets/') or not page.endswith('.md') or prefix+page not in files for page in pages):raise ValueError('AE2 guide inventory references missing Markdown')
     if any(not files.get(prefix+name) for name in ('THIRD_PARTY.md','LICENSE-AE2-GUIDE.txt')):raise ValueError('Missing AE2 guide notice or license')
     files[prefix+'AE2-COMMUNITY-PAGES.json']=data
+
+def create_extra(game,out,mods,root):
+    # No automatic vendoring. Every exact file must be explicitly reviewed and documented.
+    policy=root/'pack/extra-mods.json';entries={}
+    if policy.is_file():
+        data=json.loads(policy.read_bytes())
+        if data.get('schema')!=1 or not isinstance(data.get('mods'),dict):raise ValueError('Invalid extra mods policy')
+        tracked=set(run('git','-C',str(root),'ls-files','-z','pack/extra-mod-licenses').split('\0')) if data['mods'] else set()
+        for n,item in data['mods'].items():
+            if len(safe_path(n).parts)!=1 or n==OWN or n not in mods or not isinstance(item,dict) or item.get('sha512')!=mods[n]['sha512']:raise ValueError('Extra mod is not explicitly pinned: '+n)
+            if not isinstance(item.get('permission'),str) or not item['permission'].startswith('https://') or not isinstance(item.get('license'),str) or not item['license'].strip():raise ValueError('Missing reviewed redistribution basis: '+n)
+            if n.lower().startswith('ftb-'):raise ValueError('FTB binaries excluded until separate written permission is reviewed')
+            docs=item.get('notices')
+            if not isinstance(docs,list) or not docs or any(not isinstance(x,str) or len(safe_path(x).parts)!=1 for x in docs) or len(set(docs))!=len(docs):raise ValueError('License notice files required: '+n)
+            prefix='.meridian-updater/extra-licenses/'+n+'/'
+            entries[prefix+'redistribution.json']=json.dumps(item,indent=2,ensure_ascii=False).encode()
+            for doc in docs:
+                p=root/'pack/extra-mod-licenses'/n/doc
+                if p.relative_to(root).as_posix() not in tracked or not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(root.resolve()) or doc=='redistribution.json':raise ValueError('Missing reviewed notice: '+doc)
+                entries[prefix+doc]=p.read_bytes()
+            if sha(game/'mods'/n)!=item['sha512']:raise ValueError('Extra JAR hash differs: '+n)
+            entries['mods/'+n]=(game/'mods'/n).read_bytes()
+    with zipfile.ZipFile(out/EXTRA,'w',zipfile.ZIP_DEFLATED) as z:
+        for name,b in sorted(entries.items()):z.writestr(name,b)
+    return {'sha512':sha(out/EXTRA),'files':{n:hashlib.sha512(b).hexdigest() for n,b in entries.items()}}
+
+def extra_selected(m,side):
+    if not m.get('extra'):return {}
+    ss=m.get('server_mods') or []
+    return {name:h for name,h in m['extra']['files'].items() if side=='client' or (name.split('/')[1] if name.startswith('mods/') else name.split('/')[2]) in ss}
 
 def build(game,out,tag,server=None,bootstrap_exe=None):
     from qa import verify_offline,render_recipe_fixes,recipe_fixes,expert_recipes
@@ -201,7 +264,8 @@ def build(game,out,tag,server=None,bootstrap_exe=None):
     out.mkdir(parents=True,exist_ok=False)
     with zipfile.ZipFile(out/PAYLOAD,'w',zipfile.ZIP_DEFLATED) as z:
         for name,data in sorted(files.items()):z.writestr(name,data)
-    m=validate({'schema':1,'tag':tag,'commit':commit,'minecraft':'1.21.1','neoforge':'21.1.268','payload_sha512':sha(out/PAYLOAD),'files':{k:hashlib.sha512(v).hexdigest() for k,v in files.items()},'mods':mods,'server_mods':server_mods})
+    extra=create_extra(game,out,mods,ROOT)
+    m=validate({'schema':1,'extra':extra,'tag':tag,'commit':commit,'minecraft':'1.21.1','neoforge':'21.1.268','payload_sha512':sha(out/PAYLOAD),'files':{k:hashlib.sha512(v).hexdigest() for k,v in files.items()},'mods':mods,'server_mods':server_mods})
     write(out/META,json.dumps(m,indent=2,ensure_ascii=False).encode())
     # Bootstrap contains no tokens, game binaries, or account data.
     if bootstrap_exe is not None and (not bootstrap_exe.is_file() or bootstrap_exe.name!='MeridianStart.exe'):raise ValueError('Provide the locally built MeridianStart.exe')
@@ -214,12 +278,21 @@ def build(game,out,tag,server=None,bootstrap_exe=None):
     print('Release prepared:',tag,commit,len(files),'managed files;',len(mods),'pinned mods')
 
 def extract(payload,m,stage):
-    if sha(payload)!=m['payload_sha512']:raise ValueError('Release ZIP checksum mismatch')
+    extract_checked(payload,m['payload_sha512'],m['files'],stage)
+
+def extract_extra(payload,m,stage):
+    validate(m)
+    extra=m.get('extra')
+    if extra is None:raise ValueError('Unexpected extra archive')
+    extract_checked(payload,extra['sha512'],extra['files'],stage)
+
+def extract_checked(payload,digest,files,stage):
+    if sha(payload)!=digest:raise ValueError('Release ZIP checksum mismatch')
     with zipfile.ZipFile(payload) as z:
         names=z.namelist()
-        if len(names)!=len(set(names)) or set(names)!=set(m['files']):raise ValueError('Unexpected ZIP entries')
+        if len(names)!=len(set(names)) or set(names)!=set(files):raise ValueError('Unexpected ZIP entries')
         if sum(x.file_size for x in z.infolist())>300*1024*1024:raise ValueError('Release too large')
-        for name,h in m['files'].items():
+        for name,h in files.items():
             data=z.read(name)
             if hashlib.sha512(data).hexdigest()!=h:raise ValueError('Payload file hash mismatch: '+name)
             write(dest(stage,name),data)
@@ -236,14 +309,44 @@ def download(url,path):
             f.write(data)
 
 def fetch_mod(name,row,path):
-    match=MODRINTH.fullmatch(row['source'])
-    if not match:raise ValueError('Install this exact approved CurseForge file first: '+name+' '+row['source'])
-    u='https://api.modrinth.com/v2/version/'+match[2]
-    with urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'Meridian-Distribution/1.0'}),timeout=30,context=https_context()) as f:r=json.load(f)
-    files=[f for f in r['files'] if f.get('hashes',{}).get('sha512')==row['sha512'] and f.get('filename')==name]
-    if r.get('project_id')!=match[1] or len(files)!=1 or not files[0]['url'].startswith('https://cdn.modrinth.com/'):raise ValueError('Official mod metadata mismatch: '+name)
-    path.parent.mkdir(parents=True,exist_ok=True);download(files[0]['url'],path)
+    source=alternative(name,row) or row['source']
+    path.parent.mkdir(parents=True,exist_ok=True)
+    if source.startswith('https://github.com/'):
+        # Only exact URLs in the locally verified ALTERNATIVES table reach this branch.
+        match=re.fullmatch(r'https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)',source)
+        if not match or alternative(name,row)!=source:raise ValueError('Unapproved GitHub binary source')
+        repo,tag,asset=match.groups()
+        class AuthorRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,newurl):
+                p=urllib.parse.urlsplit(asset_url(newurl))
+                if p.hostname=='github.com' and newurl!=source:raise ValueError('Unexpected author release redirect')
+                return super().redirect_request(req,fp,code,msg,headers,newurl)
+        opener=urllib.request.build_opener(AuthorRedirect(),urllib.request.HTTPSHandler(context=https_context()))
+        with opener.open(urllib.request.Request(source,headers={'User-Agent':'Meridian-Distribution/2.0'}),timeout=60) as response,path.open('wb') as f:
+            asset_url(response.geturl());total=0
+            while data:=response.read(1024*1024):
+                total+=len(data)
+                if total>300*1024*1024:raise ValueError('Mod too large')
+                f.write(data)
+    else:
+        match=MODRINTH.fullmatch(source)
+        if not match:raise ValueError('Install this exact approved CurseForge file first: '+name+' '+row['source'])
+        u='https://api.modrinth.com/v2/version/'+match[2]
+        with urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'Meridian-Distribution/1.0'}),timeout=30,context=https_context()) as f:r=json.load(f)
+        files=[f for f in r['files'] if f.get('hashes',{}).get('sha512')==row['sha512'] and f.get('filename')==name]
+        if r.get('project_id')!=match[1] or len(files)!=1 or not files[0]['url'].startswith('https://cdn.modrinth.com/'):raise ValueError('Official mod metadata mismatch: '+name)
+        download(files[0]['url'],path)
     if sha(path)!=row['sha512']:raise ValueError('Downloaded mod checksum mismatch: '+name)
+
+def ftb_import_zip(path):
+    """References only: CurseForge App retrieves FTB JARs directly, not GitHub."""
+    manifest={'minecraft':{'version':'1.21.1','modLoaders':[{'id':'neoforge-21.1.268','primary':True}]},
+      'manifestType':'minecraftModpack','manifestVersion':1,'name':'Meridian FTB dependencies','version':'1.0.0','author':'Kwerd-u',
+      'files':[{'projectID':p,'fileID':f,'required':True} for p,f in FTB_FILES.values()],'overrides':'overrides'}
+    with zipfile.ZipFile(path,'x',zipfile.ZIP_DEFLATED) as z:
+        z.writestr('manifest.json',json.dumps(manifest,indent=2))
+        z.writestr('overrides/','')
+
 
 def stable_version(tag):
     if '-' in tag:raise ValueError('Pre-release tags are not supported in the stable channel')
@@ -254,7 +357,7 @@ def read_state(game):
     if not p.exists():return None
     return validate(json.loads(p.read_bytes()))
 
-def update_files(game,m,stage,payload=None,side='client'):
+def update_files(game,m,stage,payload=None,side='client',extra_payload=None):
     validate(m);old=read_state(game)
     version=stable_version(m['tag'])
     if old and (version<stable_version(old['tag']) or version==stable_version(old['tag']) and old!=m):raise ValueError('Refusing downgrade or changed assets under an already installed release tag');
@@ -262,7 +365,7 @@ def update_files(game,m,stage,payload=None,side='client'):
     def selected(manifest):
         if side=='server' and not manifest.get('server_mods'):raise ValueError('Release has no verified dedicated-server mod subset')
         mods=manifest['mods'] if side=='client' else {k:manifest['mods'][k] for k in manifest['server_mods']}
-        return {**{k:v for k,v in manifest['files'].items() if side=='client' or not k.startswith('resourcepacks/')},**{'mods/'+k:v['sha512'] for k,v in mods.items()}}
+        return {**{k:v for k,v in manifest['files'].items() if side=='client' or not k.startswith('resourcepacks/')},**{'mods/'+k:v['sha512'] for k,v in mods.items()},**extra_selected(manifest,side)}
     expected=selected(m)
     previous={} if old is None else selected(old)
     obsolete={k for k in previous if k not in expected}
@@ -273,16 +376,22 @@ def update_files(game,m,stage,payload=None,side='client'):
         p=dest(game,name)
         if p.exists() and sha(p)!=previous[name]:raise ValueError('Locally edited obsolete file: '+name)
     changed={k:h for k,h in expected.items() if not (p:=dest(game,k)).is_file() or sha(p)!=h}
-    manual=[m['mods'][Path(k).name]['source']+' ('+Path(k).name+')' for k in changed if k.startswith('mods/') and k not in m['files'] and CURSE.fullmatch(m['mods'][Path(k).name]['source'])]
-    if manual:raise ValueError('Install exact CurseForge files before updating:\n'+'\n'.join(manual))
+    extras=extra_selected(m,side)
+    manual=[m['mods'][Path(k).name]['source']+' ('+Path(k).name+')' for k in changed if k.startswith('mods/') and k not in m['files'] and k not in extras and CURSE.fullmatch(m['mods'][Path(k).name]['source']) and alternative(Path(k).name,m['mods'][Path(k).name]) is None]
+    if manual:
+        hint='\n\nFTB: импортируйте профиль с четырьмя закреплёнными файлами в CurseForge App: https://github.com/Kwerd-u/meridian-start/releases/latest/download/meridian-ftb-import.zip' if any(name in x for name in FTB_FILES for x in manual) else ''
+        raise ValueError('Install exact CurseForge files before updating:\n'+'\n'.join(manual)+hint)
     if not changed and not obsolete:
         if old!=m:write(dest(game,STATE),json.dumps(m).encode())
         return 0
     if any(k in m['files'] for k in changed):
         if payload is None:raise ValueError('Managed payload required')
         extract(payload,m,stage)
+    if any(k in extras for k in changed):
+        if extra_payload is None:raise ValueError('Extra mods payload required')
+        extract_extra(extra_payload,m,stage)
     for name,h in changed.items():
-        if name not in m['files']:fetch_mod(Path(name).name,m['mods'][Path(name).name],dest(stage,name))
+        if name not in m['files'] and name not in extras:fetch_mod(Path(name).name,m['mods'][Path(name).name],dest(stage,name))
         if sha(dest(stage,name))!=h:raise ValueError('Staged checksum mismatch')
     # No live files changed until EVERY requested file is staged and verified.
     backup=game/'.meridian-updater'/'backups'/uuid.uuid4().hex;backed=[];written=[]
@@ -331,7 +440,10 @@ def update(game,repo,side='client',channel='public'):
             if any((side=='client' or not k.startswith('resourcepacks/')) and (not (p:=dest(game,k)).is_file() or sha(p)!=h) for k,h in m['files'].items()):
                 if channel=='private':run('gh','release','download',m['tag'],'--repo',repo,'--pattern',PAYLOAD,'--dir',str(t))
                 else:public_asset(repo,PAYLOAD,t/PAYLOAD,m['tag'])
-            n=update_files(game,m,t/'stage',t/PAYLOAD if (t/PAYLOAD).exists() else None,side)
+            if any(not (p:=dest(game,k)).is_file() or sha(p)!=h for k,h in extra_selected(m,side).items()):
+                if channel=='private':run('gh','release','download',m['tag'],'--repo',repo,'--pattern',EXTRA,'--dir',str(t))
+                else:public_asset(repo,EXTRA,t/EXTRA,m['tag'])
+            n=update_files(game,m,t/'stage',t/PAYLOAD if (t/PAYLOAD).exists() else None,side,t/EXTRA if (t/EXTRA).exists() else None)
             print('Meridian',m['tag'],'updated files:',n)
             return m['tag'],n
     finally:l.rmdir()
@@ -482,8 +594,12 @@ def start(game):
 
 def publish(directory,repo,channel='private'):
     check_publish_repo(repo,channel);m=validate(json.loads((directory/META).read_bytes()))
-    with tempfile.TemporaryDirectory() as t:extract(directory/PAYLOAD,m,Path(t))
-    tag=m['tag'];run('gh','release','create',tag,str(directory/META),str(directory/PAYLOAD),str(directory/'meridian-bootstrap.zip'),'--repo',repo,'--draft','--title','Meridian '+tag,'--notes','Source commit: '+m['commit'])
+    with tempfile.TemporaryDirectory() as t:
+        extract(directory/PAYLOAD,m,Path(t))
+        if m.get('extra') is not None:extract_extra(directory/EXTRA,m,Path(t))
+    tag=m['tag'];paths=[str(directory/META),str(directory/PAYLOAD),str(directory/'meridian-bootstrap.zip')]
+    if m.get('extra') is not None:paths.append(str(directory/EXTRA))
+    run('gh','release','create',tag,*paths,'--repo',repo,'--draft','--title','Meridian '+tag,'--notes','Source commit: '+m['commit'])
     print(channel.capitalize()+' draft created; inspect then publish with: gh release edit '+tag+' --repo '+repo+' --draft=false --latest')
 
 def build_bootstrap(out):
@@ -566,19 +682,28 @@ def setup_gui():
         ui.destroy()
     ui.protocol('WM_DELETE_WINDOW',closing);ui.mainloop()
 
-def network_check(repo):
+def network_check(repo,check_sources=False):
     repo=repository_link(repo)
     with tempfile.TemporaryDirectory() as t:
         path=Path(t)/META;tag=public_asset(repo,META,path);m=validate(json.loads(path.read_bytes()))
         if tag is not None and tag!=m['tag']:raise ValueError('Manifest tag mismatch')
+        if check_sources:
+            verified=0
+            for name,row in m['mods'].items():
+                if alternative(name,row):fetch_mod(name,row,Path(t)/name);verified+=1
+            if verified!=len(ALTERNATIVES):raise ValueError('Not all expected exact official alternatives were present')
+            print('Exact official alternative downloads verified:',verified)
     print('HTTPS verified; public manifest:',repo,m['tag'])
 
 def main():
     if len(sys.argv)==1 and getattr(sys,'frozen',False):setup_gui();return
-    p=argparse.ArgumentParser();p.add_argument('action',choices=['build','publish','setup','update','start','bootstrap','gui','network-check']);p.add_argument('--repo',default=DEFAULT_REPO);p.add_argument('--channel',choices=['public','private']);p.add_argument('--game-dir',type=Path);p.add_argument('--launcher',type=Path);p.add_argument('--launcher-arg',action='append',default=[]);p.add_argument('--instance',type=Path);p.add_argument('--tag');p.add_argument('--bootstrap-exe',type=Path);p.add_argument('--server-instance',type=Path);p.add_argument('--side',choices=['client','server'],default='client');p.add_argument('--out',type=Path);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['build','publish','setup','update','start','bootstrap','gui','network-check','source-check','ftb-import']);p.add_argument('--repo',default=DEFAULT_REPO);p.add_argument('--channel',choices=['public','private']);p.add_argument('--game-dir',type=Path);p.add_argument('--launcher',type=Path);p.add_argument('--launcher-arg',action='append',default=[]);p.add_argument('--instance',type=Path);p.add_argument('--tag');p.add_argument('--bootstrap-exe',type=Path);p.add_argument('--server-instance',type=Path);p.add_argument('--side',choices=['client','server'],default='client');p.add_argument('--out',type=Path);a=p.parse_args()
     if getattr(sys,'frozen',False) and a.action in ('build','publish','bootstrap'):raise ValueError('Owner tooling is not bundled in the player executable')
     if a.action=='gui':setup_gui()
-    elif a.action=='network-check':network_check(a.repo)
+    elif a.action in ('network-check','source-check'):network_check(a.repo,a.action=='source-check')
+    elif a.action=='ftb-import':
+        if not a.out:raise ValueError('ftb-import requires --out ZIP file')
+        ftb_import_zip(a.out.resolve())
     elif a.action=='bootstrap':
         if not a.out:raise ValueError('bootstrap requires --out')
         build_bootstrap(a.out.resolve())
