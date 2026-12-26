@@ -1,11 +1,13 @@
 """Meridian releases. Public asset downloads need only Python 3.10+, no GitHub login.
 Private channels use gh; game authentication remains entirely in the existing launcher.
 """
-import argparse, csv, hashlib, json, os, re, shutil, subprocess, sys, tempfile, urllib.request, urllib.parse, uuid, zipfile
+import argparse, csv, hashlib, json, os, re, shutil, ssl, subprocess, sys, tempfile, urllib.request, urllib.parse, urllib.error, uuid, zipfile
 from pathlib import Path, PurePosixPath
 
 ROOT=Path(__file__).resolve().parents[1]
 DEFAULT_REPO='Kwerd-u/meridian-modpack'
+LEGACY_PUBLIC_REPO='Kwerd-u/meridian-distribution'
+TRUSTSTORE_VERSION='0.10.5'
 TAG=re.compile(r'v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\Z')
 SHA=re.compile(r'[0-9a-f]{128}\Z')
 MODRINTH=re.compile(r'https://modrinth\.com/mod/([A-Za-z0-9]+)/version/([A-Za-z0-9]+)\Z')
@@ -71,6 +73,29 @@ def check_publish_repo(repo,channel):
 
 def private(repo):check_publish_repo(repo,'private')
 
+def https_context():
+    # Windows CryptoAPI uses the OS trust store and can fetch intermediate CAs.
+    # No unverified context, custom trust roots, or certificate bypass.
+    if sys.platform=='win32':
+        try:
+            import truststore
+        except ImportError as e:
+            if getattr(sys,'frozen',False):raise RuntimeError('Meridian Start is missing its Windows TLS dependency; install the latest utility') from e
+            # The bundled EXE always includes truststore; source-only Python may use standard verification.
+            context=ssl.create_default_context()
+        else:context=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    else:context=ssl.create_default_context()
+    context.verify_mode=ssl.CERT_REQUIRED;context.check_hostname=True
+    return context
+
+def tls_problem(error):
+    reason=getattr(error,'reason',error)
+    if isinstance(reason,ssl.SSLCertVerificationError):
+        return ('HTTPS: Windows не смог подтвердить сертификат сервера. Проверка TLS не отключена. '
+                'Проверьте системные дату и время и доступ к github.com/Modrinth; если установлен корпоративный прокси или антивирус, '
+                'попросите администратора проверить его цепочку сертификатов. '+str(reason))
+    return str(error)
+
 ASSET_HOSTS={'github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','github-releases.githubusercontent.com'}
 def asset_url(url):
     p=urllib.parse.urlsplit(url)
@@ -97,7 +122,7 @@ def public_asset(repo,asset,path,tag=None):
         stable_version(tag)
     part='latest/download' if tag is None else 'download/'+tag
     url=asset_url('https://github.com/'+repo+'/releases/'+part+'/'+asset)
-    handler=AssetRedirect(repo,asset);opener=urllib.request.build_opener(handler)
+    handler=AssetRedirect(repo,asset);opener=urllib.request.build_opener(handler,urllib.request.HTTPSHandler(context=https_context()))
     req=urllib.request.Request(url,headers={'User-Agent':'Meridian-Distribution/2.0','Accept':'application/octet-stream'})
     limit=8*1024*1024 if asset==META else 300*1024*1024
     with opener.open(req,timeout=60) as response,path.open('wb') as f:
@@ -202,7 +227,7 @@ def extract(payload,m,stage):
 def download(url,path):
     # Only public official Modrinth endpoints; never forward GitHub credentials.
     req=urllib.request.Request(url,headers={'User-Agent':'Meridian-Distribution/1.0'})
-    with urllib.request.urlopen(req,timeout=60) as response, path.open('wb') as f:
+    with urllib.request.urlopen(req,timeout=60,context=https_context()) as response, path.open('wb') as f:
         if not response.url.startswith('https://'):raise ValueError('Insecure download redirect')
         total=0
         while data:=response.read(1024*1024):
@@ -214,7 +239,7 @@ def fetch_mod(name,row,path):
     match=MODRINTH.fullmatch(row['source'])
     if not match:raise ValueError('Install this exact approved CurseForge file first: '+name+' '+row['source'])
     u='https://api.modrinth.com/v2/version/'+match[2]
-    with urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'Meridian-Distribution/1.0'}),timeout=30) as f:r=json.load(f)
+    with urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'Meridian-Distribution/1.0'}),timeout=30,context=https_context()) as f:r=json.load(f)
     files=[f for f in r['files'] if f.get('hashes',{}).get('sha512')==row['sha512'] and f.get('filename')==name]
     if r.get('project_id')!=match[1] or len(files)!=1 or not files[0]['url'].startswith('https://cdn.modrinth.com/'):raise ValueError('Official mod metadata mismatch: '+name)
     path.parent.mkdir(parents=True,exist_ok=True);download(files[0]['url'],path)
@@ -388,7 +413,12 @@ def utility_settings(path):
     if not path.is_file():return {}
     data=json.loads(path.read_bytes())
     if not isinstance(data,dict):raise ValueError('Некорректные локальные настройки Meridian Start')
-    return {key:value for key,value in data.items() if key in ('repo','folder','launcher') and isinstance(value,str)}
+    settings={key:value for key,value in data.items() if key in ('repo','folder','launcher') and isinstance(value,str)}
+    # First prototype pointed at a distribution repo that was never published.
+    # Migrate only this exact previous default; keep user-selected repositories.
+    if settings.get('repo','').strip().rstrip('/').lower() in (LEGACY_PUBLIC_REPO.lower(),('https://github.com/'+LEGACY_PUBLIC_REPO).lower()):
+        settings['repo']='https://github.com/'+DEFAULT_REPO
+    return settings
 
 def utility_action(repo_value,folder,launcher,play,settings_path=None):
     repo=repository_link(repo_value);game,instance=utility_profile(folder)
@@ -458,8 +488,10 @@ def publish(directory,repo,channel='private'):
 
 def build_bootstrap(out):
     if os.name!='nt':raise ValueError('Build the Windows executable on Windows')
+    import importlib.metadata
+    if importlib.metadata.version('truststore')!=TRUSTSTORE_VERSION:raise ValueError('Install truststore=='+TRUSTSTORE_VERSION+' before building the EXE')
     out.mkdir(parents=True,exist_ok=False)
-    subprocess.run([sys.executable,'-m','PyInstaller','--onefile','--name','MeridianStart','--exclude-module','qa','--exclude-module','verify','--distpath',str(out/'dist'),'--workpath',str(out/'work'),'--specpath',str(out),str(Path(__file__).resolve())],check=True)
+    subprocess.run([sys.executable,'-m','PyInstaller','--onefile','--collect-submodules','truststore','--name','MeridianStart','--exclude-module','qa','--exclude-module','verify','--distpath',str(out/'dist'),'--workpath',str(out/'work'),'--specpath',str(out),str(Path(__file__).resolve())],check=True)
     path=out/'dist'/'MeridianStart.exe'
     if not path.is_file():raise ValueError('Windows executable not created')
     print('Standalone updater:',path)
@@ -510,7 +542,7 @@ def setup_gui():
         progress.start(12);status.set('Проверка релиза, контроль хешей и обновление…')
         def worker():
             try:results.put((True,play,utility_action(repo_name,selected,exe,play,settings_path)))
-            except Exception as e:results.put((False,play,str(e)))
+            except Exception as e:results.put((False,play,tls_problem(e)))
         threading.Thread(target=worker,daemon=True).start();ui.after(200,poll)
     def poll():
         try:ok,play,result=results.get_nowait()
@@ -534,11 +566,19 @@ def setup_gui():
         ui.destroy()
     ui.protocol('WM_DELETE_WINDOW',closing);ui.mainloop()
 
+def network_check(repo):
+    repo=repository_link(repo)
+    with tempfile.TemporaryDirectory() as t:
+        path=Path(t)/META;tag=public_asset(repo,META,path);m=validate(json.loads(path.read_bytes()))
+        if tag is not None and tag!=m['tag']:raise ValueError('Manifest tag mismatch')
+    print('HTTPS verified; public manifest:',repo,m['tag'])
+
 def main():
     if len(sys.argv)==1 and getattr(sys,'frozen',False):setup_gui();return
-    p=argparse.ArgumentParser();p.add_argument('action',choices=['build','publish','setup','update','start','bootstrap','gui']);p.add_argument('--repo',default=DEFAULT_REPO);p.add_argument('--channel',choices=['public','private']);p.add_argument('--game-dir',type=Path);p.add_argument('--launcher',type=Path);p.add_argument('--launcher-arg',action='append',default=[]);p.add_argument('--instance',type=Path);p.add_argument('--tag');p.add_argument('--bootstrap-exe',type=Path);p.add_argument('--server-instance',type=Path);p.add_argument('--side',choices=['client','server'],default='client');p.add_argument('--out',type=Path);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['build','publish','setup','update','start','bootstrap','gui','network-check']);p.add_argument('--repo',default=DEFAULT_REPO);p.add_argument('--channel',choices=['public','private']);p.add_argument('--game-dir',type=Path);p.add_argument('--launcher',type=Path);p.add_argument('--launcher-arg',action='append',default=[]);p.add_argument('--instance',type=Path);p.add_argument('--tag');p.add_argument('--bootstrap-exe',type=Path);p.add_argument('--server-instance',type=Path);p.add_argument('--side',choices=['client','server'],default='client');p.add_argument('--out',type=Path);a=p.parse_args()
     if getattr(sys,'frozen',False) and a.action in ('build','publish','bootstrap'):raise ValueError('Owner tooling is not bundled in the player executable')
     if a.action=='gui':setup_gui()
+    elif a.action=='network-check':network_check(a.repo)
     elif a.action=='bootstrap':
         if not a.out:raise ValueError('bootstrap requires --out')
         build_bootstrap(a.out.resolve())
@@ -563,4 +603,4 @@ def main():
 if __name__=='__main__':
     try:main()
     except (ValueError,OSError,RuntimeError,subprocess.SubprocessError) as e:
-        print('Meridian NOT UPDATED:',str(e) if not isinstance(e,subprocess.SubprocessError) else 'gh/git failed; check your authorization or network',file=sys.stderr);sys.exit(1)
+        print('Meridian NOT UPDATED:',tls_problem(e) if not isinstance(e,subprocess.SubprocessError) else 'gh/git failed; check your authorization or network',file=sys.stderr);sys.exit(1)
